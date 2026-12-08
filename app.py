@@ -339,74 +339,108 @@ def analyze_resume_safely(resume_text):
 
 
 def evaluate_answer_safely(question, answer):
-    if not answer.strip():
+    answer = safe_text(answer).strip()
+
+    if not answer:
         return {
-            "score": 0,
-            "strengths": ["No answer was submitted."],
-            "improvements": ["Provide a complete answer before continuing."],
-            "summary": "No answer available for evaluation.",
+            "evaluation_failed": True,
+            "error": "Please provide an answer before evaluation.",
         }
 
-    if AI_ENGINE_AVAILABLE:
-        attempts = [
-            lambda: evaluate_answer(question, answer, st.session_state.job_role),
-            lambda: evaluate_answer(
-                question=question,
-                answer=answer,
-                job_role=st.session_state.job_role,
+    if not AI_ENGINE_AVAILABLE:
+        return {
+            "evaluation_failed": True,
+            "error": "AI engine is unavailable. Check utils/ai_engine.py and its dependencies.",
+        }
+
+    try:
+        result = evaluate_answer(
+            question,
+            answer,
+            st.session_state.resume_text,
+            st.session_state.job_role,
+            st.session_state.difficulty,
+        )
+
+        if not isinstance(result, dict):
+            raise ValueError("The AI engine returned an invalid evaluation response.")
+
+        score = result.get("score", result.get("overall_score"))
+        if score is None:
+            raise ValueError("The AI engine did not return an evaluation score.")
+
+        score = float(score)
+        if not 0 <= score <= 10:
+            raise ValueError("The AI engine returned a score outside the 0–10 range.")
+
+        strengths = result.get("strengths") or []
+        improvements = result.get(
+            "improvements",
+            result.get("areas_for_improvement", []),
+        ) or []
+        better_answer = result.get("better_answer", "") or ""
+
+        if isinstance(strengths, str):
+            strengths = [strengths]
+        if isinstance(improvements, str):
+            improvements = [improvements]
+
+        failure_text = " ".join(str(item) for item in improvements).lower()
+        better_answer_text = str(better_answer).lower()
+        if (
+            score == 0
+            and not strengths
+            and (
+                "could not be processed" in failure_text
+                or "unable to generate" in better_answer_text
+            )
+        ):
+            raise ValueError(
+                "Gemini could not evaluate this answer. Check your API key and try again."
+            )
+
+        return {
+            "evaluation_failed": False,
+            "score": score,
+            "strengths": strengths,
+            "improvements": improvements,
+            "summary": result.get(
+                "summary",
+                result.get("feedback", "AI evaluation completed."),
             ),
-            lambda: evaluate_answer(question, answer),
-        ]
+            "better_answer": better_answer,
+        }
 
-        for attempt in attempts:
-            try:
-                result = attempt()
-                if isinstance(result, dict):
-                    score = result.get("score", result.get("overall_score", 7))
-                    return {
-                        "score": float(score),
-                        "strengths": result.get("strengths", ["Answer submitted successfully."]),
-                        "improvements": result.get(
-                            "improvements",
-                            result.get("areas_for_improvement", ["Add more specific examples."]),
-                        ),
-                        "summary": result.get(
-                            "summary",
-                            result.get("feedback", "AI evaluation generated."),
-                        ),
-                    }
-            except TypeError:
-                continue
-            except Exception:
-                break
-
-    words = len(answer.split())
-    score = min(10, max(4, round(words / 25 + 5, 1)))
-    return {
-        "score": score,
-        "strengths": [
-            "You provided a complete response.",
-            "Your answer addressed the interview question.",
-        ],
-        "improvements": [
-            "Use a clearer structure such as STAR or Problem → Action → Result.",
-            "Add measurable outcomes and concrete examples.",
-        ],
-        "summary": "Your answer was recorded. Add more specific technical details and measurable impact for a stronger response.",
-    }
+    except Exception as error:
+        return {
+            "evaluation_failed": True,
+            "error": str(error),
+        }
 
 
 def average_score():
-    scores = [
-        float(item.get("score", 0))
-        for item in st.session_state.feedback
-        if isinstance(item, dict)
-    ]
+    scores = []
+    for item in st.session_state.feedback:
+        if not isinstance(item, dict) or item.get("evaluation_failed"):
+            continue
+        try:
+            score = float(item.get("score"))
+        except (TypeError, ValueError):
+            continue
+        if 0 <= score <= 10:
+            scores.append(score)
     return round(sum(scores) / len(scores), 1) if scores else 0.0
 
 
 def completed_count():
-    return len(st.session_state.feedback)
+    return sum(
+        1
+        for item in st.session_state.feedback
+        if isinstance(item, dict)
+        and item
+        and not item.get("evaluation_failed")
+        and item.get("score") is not None
+    )
 
 
 def save_interview_to_history():
@@ -1149,12 +1183,18 @@ def render_live_interview():
                     answer,
                 )
 
-            # Replace existing feedback if user resubmits the same question.
-            while len(st.session_state.feedback) <= current_index:
-                st.session_state.feedback.append({})
+            if result.get("evaluation_failed"):
+                st.error(
+                    f"AI Evaluation Failed: {result.get('error', 'Please try again.') }"
+                )
+                st.session_state.answer_submitted = False
+            else:
+                # Keep one successful evaluation for each question.
+                while len(st.session_state.feedback) <= current_index:
+                    st.session_state.feedback.append({})
 
-            st.session_state.feedback[current_index] = result
-            st.session_state.answer_submitted = True
+                st.session_state.feedback[current_index] = result
+                st.session_state.answer_submitted = True
 
     if (
         st.session_state.answer_submitted
@@ -1187,6 +1227,10 @@ def render_live_interview():
             st.subheader("🚀 Improve Next")
             for item in result.get("improvements", []):
                 st.write(f"• {safe_text(item)}")
+
+        if result.get("better_answer"):
+            with st.expander("💡 View an Improved Sample Answer"):
+                st.write(result["better_answer"])
 
         if current_index < total_questions - 1:
             if st.button(
@@ -1312,9 +1356,16 @@ def render_analytics():
         if st.button("📄 Generate Interview Report"):
             try:
                 report = generate_interview_report(
+                    average_score(),
+                    st.session_state.job_role,
+                    st.session_state.interview_type,
+                    st.session_state.difficulty,
                     st.session_state.questions,
                     st.session_state.answers,
                     st.session_state.feedback,
+                    st.session_state.interview_insights,
+                    st.session_state.skill_gap_analysis,
+                    st.session_state.improvement_roadmap,
                 )
                 if report:
                     st.download_button(
@@ -1322,9 +1373,16 @@ def render_analytics():
                         data=report,
                         file_name="InterviewAI_Interview_Report.pdf",
                         mime="application/pdf",
+                        key="download_interview_report",
                     )
+                else:
+                    st.error("PDF report could not be generated.")
             except Exception as error:
                 st.warning(f"Report generation is not available: {error}")
+    else:
+        st.warning(
+            "PDF generator unavailable. Install ReportLab using: pip install reportlab"
+        )
 
 
 # ======================================================================
