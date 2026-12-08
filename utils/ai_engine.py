@@ -1,3 +1,4 @@
+
 import os
 import time
 import json
@@ -5,113 +6,65 @@ import re
 
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
 
-
-# =========================================================
-# LOAD ENVIRONMENT VARIABLES
-# =========================================================
 
 load_dotenv()
 
-
-# =========================================================
-# GEMINI API KEY
-# =========================================================
-
 api_key = os.getenv("GEMINI_API_KEY")
 
-
 if not api_key:
-
-    raise ValueError(
-        "GEMINI_API_KEY was not found in the .env file."
-    )
-
-
-# =========================================================
-# GEMINI CLIENT
-# =========================================================
+    raise ValueError("GEMINI_API_KEY was not found in the .env file.")
 
 client = genai.Client(
-    api_key=api_key
+    api_key=api_key,
+    http_options=types.HttpOptions(timeout=20000)
 )
-
-
-# =========================================================
-# MODEL
-# =========================================================
 
 MODEL_NAME = "gemini-3.1-flash-lite"
 
 
-# =========================================================
-# AI RESPONSE HELPER
-# =========================================================
-
 def generate_ai_response(
     prompt,
-    retries=3
+    retries=2,
+    max_output_tokens=2048,
+    response_mime_type=None,
+    temperature=0.4
 ):
-
     last_error = None
 
+    config = types.GenerateContentConfig(
+        max_output_tokens=max_output_tokens,
+        temperature=temperature,
+        response_mime_type=response_mime_type
+    )
 
-    for attempt in range(retries):
-
+    for attempt in range(max(1, retries)):
         try:
-
             response = client.models.generate_content(
                 model=MODEL_NAME,
-                contents=prompt
+                contents=prompt,
+                config=config
             )
 
-
-            response_text = getattr(
-                response,
-                "text",
-                None
-            )
-
+            response_text = getattr(response, "text", None)
 
             if not response_text:
-
-                raise ValueError(
-                    "Empty response received from Gemini."
-                )
-
+                raise ValueError("Empty response received from Gemini.")
 
             return response_text.strip()
 
-
         except Exception as error:
-
             last_error = error
 
-
             if attempt < retries - 1:
-
-                time.sleep(
-                    3 * (attempt + 1)
-                )
-
+                time.sleep(1)
 
     raise last_error
 
 
-# =========================================================
-# JSON CLEANER
-# =========================================================
-
-def clean_json_response(
-    response_text
-):
-
-    response_text = (
-        response_text.strip()
-    )
-
-
-    # Remove markdown opening fence
+def clean_json_response(response_text):
+    response_text = response_text.strip()
 
     response_text = re.sub(
         r"^```(?:json)?\s*",
@@ -120,17 +73,11 @@ def clean_json_response(
         flags=re.IGNORECASE
     )
 
-
-    # Remove markdown closing fence
-
     response_text = re.sub(
         r"\s*```$",
         "",
         response_text
     )
-
-
-    # Find JSON object
 
     json_match = re.search(
         r"\{.*\}",
@@ -138,979 +85,516 @@ def clean_json_response(
         flags=re.DOTALL
     )
 
-
     if json_match:
+        response_text = json_match.group(0)
 
-        response_text = (
-            json_match.group(0)
-        )
-
-
-    return json.loads(
-        response_text
-    )
+    return json.loads(response_text)
 
 
-# =========================================================
-# NORMALIZE LIST ITEMS
-# =========================================================
-
-def normalize_string_list(
-    items
-):
-
+def normalize_string_list(items):
     if not items:
-
         return []
 
-
-    if not isinstance(
-        items,
-        list
-    ):
-
+    if not isinstance(items, list):
         items = [items]
-
 
     normalized = []
 
-
     for item in items:
-
-        if isinstance(
-            item,
-            dict
-        ):
-
-            skill = item.get(
-                "skill",
-                item.get(
-                    "name",
-                    str(item)
-                )
-            )
-
-
-            normalized.append(
-                str(skill)
-            )
-
-
+        if isinstance(item, dict):
+            skill = item.get("skill", item.get("name", str(item)))
+            normalized.append(str(skill))
         else:
-
-            normalized.append(
-                str(item)
-            )
-
+            normalized.append(str(item))
 
     return normalized
 
 
-# =========================================================
-# RESUME ANALYSIS
-# =========================================================
-
-def analyze_resume(
-    resume_text,
-    job_role
-):
-
+def analyze_resume(resume_text, job_role):
     prompt = f"""
-You are an expert technical recruiter and interview preparation assistant.
+You are an expert technical recruiter.
 
-Analyze the following candidate resume for the target job role.
+Analyze this resume for the target job role.
 
-TARGET JOB ROLE:
+JOB ROLE:
 {job_role}
 
 RESUME:
 {resume_text}
 
-Provide the analysis using these headings:
-
-## Candidate Summary
-
-## Technical Skills
-
-## Projects
-
-## Strong Areas
-
-## Interview Focus Areas
-
-Keep the response clear, structured and concise.
+Provide concise sections:
+Candidate Summary
+Technical Skills
+Projects
+Strong Areas
+Interview Focus Areas
 """
 
-
     return generate_ai_response(
-        prompt
+        prompt,
+        max_output_tokens=1200
     )
 
 
-# =========================================================
-# QUESTION GENERATION
-# =========================================================
-
 def generate_interview_questions(
-
     resume_text,
-
     resume_analysis,
-
     job_role,
-
     interview_type,
-
     difficulty
-
 ):
-
     prompt = f"""
-You are an expert AI interviewer.
+You are an expert technical interviewer.
 
-Create a personalized mock interview.
+Generate exactly 10 personalized interview questions.
 
-TARGET JOB ROLE:
-{job_role}
+JOB ROLE: {job_role}
+INTERVIEW TYPE: {interview_type}
+DIFFICULTY: {difficulty}
 
-INTERVIEW TYPE:
-{interview_type}
-
-DIFFICULTY:
-{difficulty}
-
-CANDIDATE RESUME:
+RESUME:
 {resume_text}
 
 RESUME ANALYSIS:
 {resume_analysis}
 
-Generate exactly 10 interview questions.
-
-RULES:
-
-1. Personalize questions using the candidate's actual skills.
-2. Use the candidate's projects where relevant.
-3. Match the selected job role.
-4. Match the selected interview type.
-5. Match the selected difficulty.
-6. Avoid duplicate questions.
-7. Include practical and scenario-based questions.
-8. Do not generate headings.
-
-Return only a numbered list:
-
-1. Question
-2. Question
-...
-10. Question
+Rules:
+- Use the candidate's actual skills and projects.
+- Match the selected role, interview type and difficulty.
+- Include practical and scenario-based questions.
+- Avoid duplicate questions.
+- Return only a numbered list from 1 to 10.
 """
 
-
     return generate_ai_response(
-        prompt
+        prompt,
+        max_output_tokens=1200
     )
 
 
-# =========================================================
-# EXTRACT QUESTIONS
-# =========================================================
-
-def extract_questions(
-    response_text
-):
-
+def extract_questions(response_text):
     if not response_text:
-
         return []
-
 
     questions = []
 
-
-    lines = (
-        response_text.splitlines()
-    )
-
-
-    for line in lines:
-
+    for line in response_text.splitlines():
         line = line.strip()
-
-
-        if not line:
-
-            continue
-
 
         match = re.match(
             r"^\s*\d+\s*[\.\)\:\-]\s*(.+)",
             line
         )
 
-
         if match:
-
-            question = (
-                match.group(1).strip()
-            )
-
+            question = match.group(1).strip()
 
             if question:
-
-                questions.append(
-                    question
-                )
-
-
-    # Fallback
+                questions.append(question)
 
     if not questions:
-
         parts = re.split(
             r"\n?\s*\d+\s*[\.\)\:\-]\s*",
             response_text
         )
 
-
         for part in parts:
-
             part = part.strip()
 
-
             if len(part) > 10:
-
-                questions.append(
-                    part.replace(
-                        "\n",
-                        " "
-                    )
-                )
-
-
-    # Remove duplicates
+                questions.append(part.replace("\n", " "))
 
     unique_questions = []
 
-
     for question in questions:
-
         if question not in unique_questions:
-
-            unique_questions.append(
-                question
-            )
-
+            unique_questions.append(question)
 
     return unique_questions[:10]
 
 
-# =========================================================
-# ANSWER EVALUATION
-# =========================================================
-
 def evaluate_answer(
-
     question,
-
     answer,
-
     resume_text,
-
     job_role,
-
     difficulty
-
 ):
-
     prompt = f"""
 You are an expert technical interviewer.
 
-Evaluate the candidate's answer.
+Evaluate the candidate's answer fairly.
 
-JOB ROLE:
-{job_role}
-
-DIFFICULTY:
-{difficulty}
-
-RESUME:
-{resume_text}
+JOB ROLE: {job_role}
+DIFFICULTY: {difficulty}
 
 QUESTION:
-{question}
+{question[:1500]}
 
 CANDIDATE ANSWER:
-{answer}
+{answer[:4000]}
 
-Return ONLY valid JSON.
+Evaluate:
+- Technical correctness
+- Relevance to the question
+- Clarity
+- Technical understanding
 
-Use exactly this structure:
+Return ONLY valid JSON in this exact format:
 
 {{
-    "score": 8.5,
-
+    "score": 5.5,
     "strengths": [
-        "Strength 1",
-        "Strength 2",
-        "Strength 3"
+        "One genuine strength",
+        "Another genuine strength"
     ],
-
     "improvements": [
-        "Improvement 1",
-        "Improvement 2",
-        "Improvement 3"
+        "One specific improvement",
+        "Another specific improvement"
     ],
-
-    "better_answer": "A stronger example answer."
+    "better_answer": "A concise and technically correct improved answer."
 }}
 
-RULES:
-
-1. Score must be between 0 and 10.
-2. Evaluate correctness.
-3. Evaluate technical depth.
-4. Evaluate clarity.
-5. Evaluate relevance.
-6. Return JSON only.
+Rules:
+- Score must be between 0 and 10.
+- Do not give a high score to an incorrect or irrelevant answer.
+- Give a low score when the answer demonstrates poor understanding.
+- Do not invent strengths.
+- Keep feedback specific and concise.
+- Keep the better answer around 80 to 120 words.
+- Return JSON only.
 """
 
-
     try:
-
-        response_text = (
-            generate_ai_response(
-                prompt
-            )
+        response_text = generate_ai_response(
+            prompt,
+            retries=1,
+            max_output_tokens=450,
+            response_mime_type="application/json",
+            temperature=0.2
         )
 
-
-        evaluation = (
-            clean_json_response(
-                response_text
-            )
-        )
-
+        evaluation = clean_json_response(response_text)
 
         evaluation["score"] = float(
-            evaluation.get(
-                "score",
-                0
-            )
+            evaluation.get("score", 0)
         )
-
 
         evaluation["score"] = max(
             0,
-            min(
-                10,
-                evaluation["score"]
-            )
+            min(10, evaluation["score"])
         )
 
-
-        evaluation["strengths"] = (
-            normalize_string_list(
-                evaluation.get(
-                    "strengths",
-                    []
-                )
-            )
+        evaluation["strengths"] = normalize_string_list(
+            evaluation.get("strengths", [])
         )
 
-
-        evaluation["improvements"] = (
-            normalize_string_list(
-                evaluation.get(
-                    "improvements",
-                    []
-                )
-            )
+        evaluation["improvements"] = normalize_string_list(
+            evaluation.get("improvements", [])
         )
-
 
         evaluation["better_answer"] = str(
-            evaluation.get(
-                "better_answer",
-                ""
-            )
+            evaluation.get("better_answer", "")
         )
-
 
         return evaluation
 
-
-    except Exception as error:
-
+    except Exception:
         return {
-
             "score": 0.0,
-
             "strengths": [
                 "Answer was submitted successfully."
             ],
-
             "improvements": [
                 "AI evaluation could not be processed. Please try again."
             ],
-
             "better_answer": (
                 "Unable to generate an improved answer at this moment."
             )
-
         }
 
 
-# =========================================================
-# ADVANCED INTERVIEW INSIGHTS
-# =========================================================
-
 def generate_interview_insights(
-
     questions,
-
     answers,
-
     feedback,
-
     job_role
-
 ):
-
     prompt = f"""
-You are an expert interview coach and technical recruiter.
+You are an expert interview coach.
 
-Analyze this complete interview.
+Analyze the completed interview.
 
-TARGET JOB ROLE:
-{job_role}
+JOB ROLE: {job_role}
 
 QUESTIONS:
-{json.dumps(questions, indent=2)}
+{json.dumps(questions)}
 
-CANDIDATE ANSWERS:
-{json.dumps(answers, indent=2)}
+ANSWERS:
+{json.dumps(answers)}
 
-QUESTION FEEDBACK:
-{json.dumps(feedback, indent=2)}
+FEEDBACK:
+{json.dumps(feedback)}
 
-Return ONLY valid JSON.
-
-Use EXACTLY this structure:
+Return ONLY valid JSON:
 
 {{
     "technical_score": 75,
-
     "communication_score": 70,
-
     "confidence_score": 65,
-
     "problem_solving_score": 72,
-
     "interview_readiness": "Developing",
-
     "overall_summary": "Brief performance summary.",
-
-    "strong_areas": [
-        "Area 1",
-        "Area 2",
-        "Area 3"
-    ],
-
-    "weak_areas": [
-        "Area 1",
-        "Area 2",
-        "Area 3"
-    ]
+    "strong_areas": ["Area 1", "Area 2"],
+    "weak_areas": ["Area 1", "Area 2"]
 }}
 
-RULES:
-
-1. All score values must be between 0 and 100.
-2. Use the candidate's actual answers and feedback.
-3. Interview readiness must be one of:
-   "Beginner",
-   "Developing",
-   "Interview Ready",
-   "Highly Prepared".
-4. Return only JSON.
+Scores must be between 0 and 100.
+Readiness must be Beginner, Developing, Interview Ready, or Highly Prepared.
 """
 
-
     try:
-
-        response_text = (
-            generate_ai_response(
-                prompt
-            )
+        response_text = generate_ai_response(
+            prompt,
+            max_output_tokens=700,
+            response_mime_type="application/json"
         )
 
-
-        insights = (
-            clean_json_response(
-                response_text
-            )
-        )
-
+        insights = clean_json_response(response_text)
 
         score_keys = [
-
             "technical_score",
-
             "communication_score",
-
             "confidence_score",
-
             "problem_solving_score"
-
         ]
 
-
         for key in score_keys:
-
             try:
-
-                value = float(
-                    insights.get(
-                        key,
-                        0
-                    )
-                )
-
-
-                insights[key] = max(
-                    0,
-                    min(
-                        100,
-                        value
-                    )
-                )
-
-
-            except (
-                TypeError,
-                ValueError
-            ):
-
+                value = float(insights.get(key, 0))
+                insights[key] = max(0, min(100, value))
+            except (TypeError, ValueError):
                 insights[key] = 0
 
-
-        insights["strong_areas"] = (
-            normalize_string_list(
-                insights.get(
-                    "strong_areas",
-                    []
-                )
-            )
+        insights["strong_areas"] = normalize_string_list(
+            insights.get("strong_areas", [])
         )
 
-
-        insights["weak_areas"] = (
-            normalize_string_list(
-                insights.get(
-                    "weak_areas",
-                    []
-                )
-            )
+        insights["weak_areas"] = normalize_string_list(
+            insights.get("weak_areas", [])
         )
-
 
         insights["overall_summary"] = str(
-            insights.get(
-                "overall_summary",
-                ""
-            )
+            insights.get("overall_summary", "")
         )
-
 
         return insights
 
-
     except Exception:
-
         return {
-
             "technical_score": 0,
-
             "communication_score": 0,
-
             "confidence_score": 0,
-
             "problem_solving_score": 0,
-
             "interview_readiness": "Developing",
-
             "overall_summary": (
                 "Your interview has been completed. Continue "
                 "practicing your technical and communication skills."
             ),
-
             "strong_areas": [],
-
             "weak_areas": []
-
         }
 
 
-# =========================================================
-# SKILL GAP ANALYSIS
-# =========================================================
-
 def generate_skill_gap_analysis(
-
     resume_text,
-
     resume_analysis,
-
     job_role,
-
     questions,
-
     feedback
-
 ):
-
     prompt = f"""
-You are an expert technical recruiter and AI career coach.
+You are an expert technical recruiter.
 
 Perform a skill gap analysis.
 
-TARGET JOB ROLE:
-{job_role}
+JOB ROLE: {job_role}
 
-CANDIDATE RESUME:
+RESUME:
 {resume_text}
 
 RESUME ANALYSIS:
 {resume_analysis}
 
-INTERVIEW QUESTIONS:
-{json.dumps(questions, indent=2)}
+QUESTIONS:
+{json.dumps(questions)}
 
-INTERVIEW FEEDBACK:
-{json.dumps(feedback, indent=2)}
+FEEDBACK:
+{json.dumps(feedback)}
 
-Return ONLY valid JSON.
-
-Use EXACTLY this structure:
+Return ONLY valid JSON:
 
 {{
     "skill_match_percentage": 70,
-
-    "strong_skills": [
-        "Skill 1",
-        "Skill 2",
-        "Skill 3"
-    ],
-
-    "skills_to_improve": [
-        "Skill 1",
-        "Skill 2",
-        "Skill 3"
-    ],
-
-    "missing_skills": [
-        "Skill 1",
-        "Skill 2",
-        "Skill 3"
-    ],
-
-    "recommended_skills": [
-        "Skill 1",
-        "Skill 2",
-        "Skill 3"
-    ],
-
+    "strong_skills": ["Skill 1", "Skill 2"],
+    "skills_to_improve": ["Skill 1", "Skill 2"],
+    "missing_skills": ["Skill 1", "Skill 2"],
+    "recommended_skills": ["Skill 1", "Skill 2"],
     "career_advice": "Practical personalized career advice."
 }}
 
-RULES:
-
-1. Skill match percentage must be between 0 and 100.
-2. Use resume and interview performance.
-3. Do not invent irrelevant skills.
-4. Prioritize skills for the selected job role.
-5. Return only JSON.
+Use actual resume and interview information.
+Percentage must be between 0 and 100.
 """
 
-
     try:
-
-        response_text = (
-            generate_ai_response(
-                prompt
-            )
+        response_text = generate_ai_response(
+            prompt,
+            max_output_tokens=700,
+            response_mime_type="application/json"
         )
 
-
-        result = (
-            clean_json_response(
-                response_text
-            )
-        )
-
+        result = clean_json_response(response_text)
 
         try:
-
             result["skill_match_percentage"] = max(
                 0,
                 min(
                     100,
-                    float(
-                        result.get(
-                            "skill_match_percentage",
-                            0
-                        )
-                    )
+                    float(result.get("skill_match_percentage", 0))
                 )
             )
-
-
-        except (
-            TypeError,
-            ValueError
-        ):
-
-            result[
-                "skill_match_percentage"
-            ] = 0
-
+        except (TypeError, ValueError):
+            result["skill_match_percentage"] = 0
 
         list_keys = [
-
             "strong_skills",
-
             "skills_to_improve",
-
             "missing_skills",
-
             "recommended_skills"
-
         ]
 
-
         for key in list_keys:
-
-            result[key] = (
-                normalize_string_list(
-                    result.get(
-                        key,
-                        []
-                    )
-                )
+            result[key] = normalize_string_list(
+                result.get(key, [])
             )
-
 
         result["career_advice"] = str(
-            result.get(
-                "career_advice",
-                ""
-            )
+            result.get("career_advice", "")
         )
-
 
         return result
 
-
     except Exception:
-
         return {
-
             "skill_match_percentage": 0,
-
             "strong_skills": [],
-
             "skills_to_improve": [],
-
             "missing_skills": [],
-
             "recommended_skills": [],
-
             "career_advice": (
                 "Continue strengthening the skills required "
                 "for your selected job role."
             )
-
         }
 
 
-# =========================================================
-# PERSONALIZED 4-WEEK ROADMAP
-# =========================================================
-
 def generate_improvement_roadmap(
-
     job_role,
-
     interview_insights,
-
     skill_gap
-
 ):
-
     prompt = f"""
 You are an expert technical career mentor.
 
-Create a personalized four-week improvement roadmap.
+Create a practical four-week improvement roadmap.
 
-TARGET JOB ROLE:
-{job_role}
+JOB ROLE: {job_role}
 
 INTERVIEW INSIGHTS:
-{json.dumps(interview_insights, indent=2)}
+{json.dumps(interview_insights)}
 
 SKILL GAP ANALYSIS:
-{json.dumps(skill_gap, indent=2)}
+{json.dumps(skill_gap)}
 
-Return ONLY valid JSON.
-
-Use EXACTLY this structure:
+Return ONLY valid JSON:
 
 {{
     "week_1": {{
         "title": "Foundation",
-        "focus": [
-            "Task 1",
-            "Task 2",
-            "Task 3"
-        ]
+        "focus": ["Task 1", "Task 2", "Task 3"]
     }},
-
     "week_2": {{
         "title": "Core Skills",
-        "focus": [
-            "Task 1",
-            "Task 2",
-            "Task 3"
-        ]
+        "focus": ["Task 1", "Task 2", "Task 3"]
     }},
-
     "week_3": {{
         "title": "Practical Growth",
-        "focus": [
-            "Task 1",
-            "Task 2",
-            "Task 3"
-        ]
+        "focus": ["Task 1", "Task 2", "Task 3"]
     }},
-
     "week_4": {{
         "title": "Interview Ready",
-        "focus": [
-            "Task 1",
-            "Task 2",
-            "Task 3"
-        ]
+        "focus": ["Task 1", "Task 2", "Task 3"]
     }},
-
-    "final_advice": "Motivational and practical next step."
+    "final_advice": "Practical next step."
 }}
 
-RULES:
-
-1. Create exactly four weeks.
-2. Make tasks practical.
-3. Focus on weak and missing skills.
-4. Include technical preparation and interview preparation.
-5. Keep each week realistic.
-6. Return only JSON.
+Focus on weak and missing skills.
+Keep tasks realistic and practical.
 """
 
-
     try:
-
-        response_text = (
-            generate_ai_response(
-                prompt
-            )
+        response_text = generate_ai_response(
+            prompt,
+            max_output_tokens=800,
+            response_mime_type="application/json"
         )
 
-
-        roadmap = (
-            clean_json_response(
-                response_text
-            )
-        )
-
+        roadmap = clean_json_response(response_text)
 
         for week in [
-
             "week_1",
-
             "week_2",
-
             "week_3",
-
             "week_4"
-
         ]:
-
-            if not isinstance(
-                roadmap.get(
-                    week
-                ),
-                dict
-            ):
-
+            if not isinstance(roadmap.get(week), dict):
                 roadmap[week] = {}
 
-
             roadmap[week]["title"] = str(
-                roadmap[week].get(
-                    "title",
-                    ""
-                )
+                roadmap[week].get("title", "")
             )
 
-
-            roadmap[week]["focus"] = (
-                normalize_string_list(
-                    roadmap[week].get(
-                        "focus",
-                        []
-                    )
-                )
+            roadmap[week]["focus"] = normalize_string_list(
+                roadmap[week].get("focus", [])
             )
-
 
         roadmap["final_advice"] = str(
-            roadmap.get(
-                "final_advice",
-                ""
-            )
+            roadmap.get("final_advice", "")
         )
-
 
         return roadmap
 
-
     except Exception:
-
         return {
-
             "week_1": {
                 "title": "Foundation",
                 "focus": []
             },
-
             "week_2": {
                 "title": "Core Skills",
                 "focus": []
             },
-
             "week_3": {
                 "title": "Practical Growth",
                 "focus": []
             },
-
             "week_4": {
                 "title": "Interview Ready",
                 "focus": []
             },
-
             "final_advice": (
                 f"Continue practicing consistently to prepare "
                 f"for the {job_role} role."
             )
-
         }
